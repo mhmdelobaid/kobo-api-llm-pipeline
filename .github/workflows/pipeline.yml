@@ -1,0 +1,37 @@
+name: Kobo pipeline
+
+on:
+  schedule:
+    - cron: "17 * * * *"      # every hour at minute 17
+  workflow_dispatch:          # run manually from the Actions tab
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  run:
+    needs: test
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - name: Pull, tag and append
+        env:
+          KOBO_SERVER: ${{ vars.KOBO_SERVER }}
+          KOBO_ASSET_UID: ${{ vars.KOBO_ASSET_UID }}
+          GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID }}
+          KOBO_TOKEN: ${{ secrets.KOBO_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python -m kobo_pipeline.cli --sink sheets

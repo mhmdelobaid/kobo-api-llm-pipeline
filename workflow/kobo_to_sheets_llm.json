@@ -1,0 +1,305 @@
+{
+  "name": "Kobo API → LLM tagging → Google Sheets",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "6df89428-bda7-458a-89b4-4a62c1652414",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Edit these two values, then save.\nconst KOBO_SERVER = 'https://kf.kobotoolbox.org';   // or https://eu.kobotoolbox.org\nconst ASSET_UID = 'YOUR_FORM_ASSET_UID';            // from the form URL: /#/forms/<ASSET_UID>/...\n\n// Checkpoint: only pull submissions newer than the last successful run.\n// Note: n8n keeps static data only for production (active) executions, not manual test runs.\nconst store = $getWorkflowStaticData('global');\nconst since = store.lastSubmissionTime || '2000-01-01T00:00:00';\n\nreturn [{ json: { koboServer: KOBO_SERVER, assetUid: ASSET_UID, since } }];"
+      },
+      "id": "42b25444-3081-47ca-9e22-eee2145bdde1",
+      "name": "Config + checkpoint",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.koboServer }}/api/v2/assets/{{ $json.assetUid }}/data/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "json"
+            },
+            {
+              "name": "limit",
+              "value": "1000"
+            },
+            {
+              "name": "query",
+              "value": "={{ JSON.stringify({ _submission_time: { $gt: $json.since } }) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "dc87a57c-81be-45c1-88fa-27df184012d7",
+      "name": "Kobo API: get new submissions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "results",
+        "options": {}
+      },
+      "id": "2427065a-6617-4289-a8e4-ff862e7d8ad9",
+      "name": "One item per submission",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Kobo returns group paths like 'group_a/households' and system fields like '_attachments'.\n// Keep what a reviewer needs and give it clean column names.\nconst DROP = ['_attachments', '_geolocation', '_tags', '_notes', '_validation_status', 'meta/', 'formhub/'];\nconst out = {};\nfor (const [key, value] of Object.entries($json)) {\n  if (DROP.some(p => key.startsWith(p))) continue;\n  const short = key.split('/').pop();\n  out[short] = (value !== null && typeof value === 'object') ? JSON.stringify(value) : value;\n}\nout.needs_description = out.needs_description || '';\nreturn { json: out };"
+      },
+      "id": "f605a5eb-a24c-4388-a268-ddba0d0332f1",
+      "name": "Flatten fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'claude-haiku-5-5',\n  max_tokens: 150,\n  system: 'You tag humanitarian needs reports written in Arabic (often Sudanese dialect) or English. Reply with JSON only, no prose: {\"theme\": one of [\"water\",\"food\",\"health\",\"shelter\",\"protection\",\"cash\",\"education\",\"other\",\"none\"], \"urgency\": one of [\"high\",\"medium\",\"low\",\"none\"], \"language\": \"ar\" or \"en\" or \"none\"}. If the text is empty, use \"none\" for every field.',\n  messages: [{ role: 'user', content: $json.needs_description || '(empty)' }]\n}) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 5,
+              "batchInterval": 1000
+            }
+          }
+        }
+      },
+      "id": "5f897a70-98aa-497b-8e51-96acb9bca9e3",
+      "name": "LLM: tag need theme + urgency",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Join the AI tags back onto the original submission.\nconst original = $('Flatten fields').item.json;\nlet tags = { theme: 'unparsed', urgency: 'unknown', language: 'unknown' };\ntry {\n  const text = ($json.content && $json.content[0] && $json.content[0].text) || '{}';\n  tags = JSON.parse(text.replace(/```json|```/g, '').trim());\n} catch (e) { /* keep defaults; a human reviews 'unparsed' rows */ }\nreturn { json: {\n  ...original,\n  ai_theme: tags.theme,\n  ai_urgency: tags.urgency,\n  ai_language: tags.language,\n  ai_tagged_at: new Date().toISOString(),\n} };"
+      },
+      "id": "ec72f4da-a7f9-4a84-9d81-1f5a39458742",
+      "name": "Merge AI tags",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "submissions",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "6870cd28-bb4a-414d-a965-d2fa8d8af2d6",
+      "name": "Append to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Save the newest submission time so the next run only fetches newer records.\nconst rows = $('Flatten fields').all().map(i => i.json._submission_time).filter(Boolean).sort();\nconst store = $getWorkflowStaticData('global');\nif (rows.length) store.lastSubmissionTime = rows[rows.length - 1];\nreturn [{ json: { saved_checkpoint: store.lastSubmissionTime || null, rows_written: rows.length } }];"
+      },
+      "id": "469bf59f-3cd0-430b-ac49-3a04485d0850",
+      "name": "Save checkpoint",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Kobo API → LLM tagging → Google Sheets\n1. Edit **Config + checkpoint** (server + form asset UID).\n2. Kobo node: Header Auth credential `Authorization` = `Token <your Kobo API key>`.\n3. LLM node: Header Auth credential `x-api-key` = `<your Anthropic API key>`.\n4. Sheets node: pick your sheet (tab named `submissions`).\n5. Activate. The checkpoint only advances on active (production) runs.\n\nTest data only. Never send names or phone numbers to the LLM.",
+        "height": 260,
+        "width": 420
+      },
+      "id": "11c9cbaa-7fe4-4f46-b080-8ca6cb06df4d",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Config + checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config + checkpoint": {
+      "main": [
+        [
+          {
+            "node": "Kobo API: get new submissions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kobo API: get new submissions": {
+      "main": [
+        [
+          {
+            "node": "One item per submission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per submission": {
+      "main": [
+        [
+          {
+            "node": "Flatten fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flatten fields": {
+      "main": [
+        [
+          {
+            "node": "LLM: tag need theme + urgency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: tag need theme + urgency": {
+      "main": [
+        [
+          {
+            "node": "Merge AI tags",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge AI tags": {
+      "main": [
+        [
+          {
+            "node": "Append to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Save checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "active": false,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
